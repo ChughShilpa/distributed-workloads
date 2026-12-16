@@ -1,4 +1,4 @@
-# ROCm Universal Image Dockerfile
+# ROCm Training Runtime Image Dockerfile
 #
 # FIPS-friendly Features:
 # - Build tools are isolated in intermediate stage
@@ -12,7 +12,14 @@
 ################################################################################
 # Build Arguments
 ################################################################################
-ARG BASE_IMAGE=quay.io/opendatahub/odh-workbench-jupyter-minimal-rocm-py312-ubi9:3.6-v1.50
+# AIPCC channel-matched base image, pinned by epoch tag + digest.
+# The base's pip.conf is pre-configured for this channel
+# (see the com.redhat.aiplatform.index_url label). On every base tag
+# bump, verify the label still points at the PRODUCTION index:
+#   skopeo inspect --override-arch amd64 --override-os linux \
+#     docker://quay.io/aipcc/base-images/rocm7.14-torch2.12-el9.8:<tag> \
+#     | jq -r '.Labels."com.redhat.aiplatform.index_url"'
+ARG BASE_IMAGE=quay.io/aipcc/base-images/rocm7.14-torch2.12-el9.8:rocm7.14-torch2.12-1797306650@sha256:2bd6cd75af7be67cbf646a3374e230050f65f1e905430e393e97cdc76fcd0d79
 ARG PYTHON_VERSION=3.12
 ARG DOWNSTREAM=false
 
@@ -31,9 +38,10 @@ COPY --chown=1001:0 pyproject.toml requirements.txt ./
 USER 1001
 WORKDIR /opt/app-root/src
 
-# Install dependencies from AIPCC prod index
+# Install pinned dependencies
+# No --index-url needed: the AIPCC base image's pip.conf is pre-configured
+# for this channel (verify via the com.redhat.aiplatform.index_url label).
 RUN pip install --no-cache-dir --no-deps \
-    --index-url=https://console.redhat.com/api/pypi/public-rhai/rhoai/3.6/rocm7.14-ubi9/simple/ \
     -r /tmp/deps/requirements.txt
 
 # Fix permissions for OpenShift
@@ -51,10 +59,10 @@ RUN rm -rf /tmp/deps
 FROM ${BASE_IMAGE} AS final
 
 LABEL name="th-torch-rocm-py312" \
-      summary="ROCm 7.14 Python 3.12 Training Hub 11 PyTorch 2.12.0 image on UBI9" \
-      description="Universal ROCm image combining Jupyter workbench and runtime ML stack on UBI9" \
-      io.k8s.display-name="ROCm Python 3.12 Universal Training Image" \
-      io.k8s.description="Universal ROCm training image: Jupyter workbench by default; runtime when command provided."
+      summary="ROCm 7.14 Python 3.12 Training Hub 12 PyTorch 2.12.0 image on UBI9" \
+      description="ROCm training image - runtime ML stack on UBI9" \
+      io.k8s.display-name="ROCm Python 3.12 Training Runtime Image" \
+      io.k8s.description="ROCm training image: runtime by default."
 
 USER 0
 WORKDIR /opt/app-root/src
@@ -77,14 +85,30 @@ ENV ROCM_HOME=/opt/rocm/core \
 # PyArrow TLS workaround (RHELAI-2417)
 ENV LD_PRELOAD=/usr/lib64/libjemalloc.so.2
 
+# MPI environment: the channel torch wheel links libmpi.so.40 and
+# libmpi_cxx.so.40 from the base's openmpi (4.1.6-7.el9ai at /usr/lib64/openmpi),
+# but the base sets no LD_LIBRARY_PATH/ldconfig entry for it - without this ENV
+# block, `import torch` fails with "libmpi_cxx.so.40: cannot open shared object
+# file". Same block as the cpu/cuda variants.
+ENV MPI_HOME=/usr/lib64/openmpi \
+    PATH=/usr/local/bin:/usr/lib64/openmpi/bin:${PATH} \
+    LD_LIBRARY_PATH=/usr/lib64/openmpi/lib:${LD_LIBRARY_PATH}
+
 # System packages (MIDSTREAM ONLY - skipped when DOWNSTREAM=true)
 # ROCm packages are provided by the base image.
 COPY mellanox.repo /etc/yum.repos.d/
 
 RUN if [ "${DOWNSTREAM}" != "true" ]; then \
     echo "MIDSTREAM BUILD: Installing system packages..." && \
-    dnf install -y --setopt=install_weak_deps=False \
-        perl \
+    # --disablerepo='mlnx_ofed*': the Mellanox repo ships its own openmpi that
+    # obsoletes the base's openmpi-4.1.6-7.el9ai and installs to a different
+    # prefix, breaking torch's libmpi_cxx.so.40 lookup. All listed packages
+    # come from the RHEL repos (same guard as the cuda variant).
+    dnf install -y --setopt=install_weak_deps=False --disablerepo='mlnx_ofed*' \
+        # perl-interpreter, not the perl meta-package: the meta pulls perl-devel ->
+        # redhat-rpm-config -> gcc-plugin-annobin, and no annobin build matches the
+        # base's gcc-11.5.0-15.el9_8. perl-interpreter provides /usr/bin/perl.
+        perl-interpreter \
         mesa-libGL \
         skopeo \
         libibverbs-utils \
@@ -146,4 +170,3 @@ USER 1001
 WORKDIR /opt/app-root/src
 
 ENTRYPOINT ["/usr/local/bin/entrypoint-universal.sh"]
-CMD ["start-notebook.sh"]
