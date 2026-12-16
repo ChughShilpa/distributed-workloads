@@ -1,6 +1,6 @@
 # Universal Training Images
 
-Universal images that serve dual purposes: **Jupyter Workbench** (default) and **Training Runtime** (when command provided). These images are designed for FIPS compliance (best effort) and hermetic builds in downstream Konflux pipelines.
+Training **runtime** images: they execute the training command supplied by a TrainJob through its ClusterTrainingRuntime. **Workbench (Jupyter) support was removed in 3.7 EA** — these images no longer start a JupyterLab server and cannot be selected as workbench images in the dashboard. They are designed for FIPS compliance (best effort) and hermetic builds in downstream Konflux pipelines.
 
 These images are structured to support **hermetic builds** in downstream Konflux/Tekton pipelines:
 
@@ -61,7 +61,6 @@ All flavors include:
 - **Training Hub** with LoRA support
 - **PyTorch**
 - **Python 3.12**
-- **JupyterLab** (workbench mode)
 
 ### CUDA Image
 - CUDA
@@ -84,31 +83,27 @@ All flavors include:
 
 ---
 
-## Universality: Workbench + Runtime
+## Runtime-Only Behavior
 
-These images function in two modes:
+These images execute only the training command supplied by the workload:
 
-### Workbench Mode (Default)
 ```bash
-# Starts JupyterLab server
-podman run -p 8888:8888 <image>
-```
-
-### Runtime Mode
-```bash
-# Runs training command directly
+# Runs the training command directly
 podman run <image> torchrun --nproc_per_node=2 train.py
+
+# No command → fails fast with an error (this is by design)
+podman run <image>
+# Error: no command provided. This is a runtime-only training image; the workload must supply the command.
 ```
 
-The `entrypoint-universal.sh` script handles mode detection:
-- No command → starts JupyterLab
-- Command provided → executes the command
+The `entrypoint-universal.sh` script `exec`s the provided command. A runtime spec that omits the
+command fails immediately with an explicit error instead of silently starting a workbench.
 
 ---
 
 ## CVE Fixes — Python dependency updates
 
-The training images install Python packages from a **private AIPCC PyPI index** (not public PyPI). Each image's Dockerfile specifies its index URL via `--index-url` — read it from the Dockerfile of the affected image.
+The training images install Python packages from a **private AIPCC PyPI index** (not public PyPI). The **AIPCC base image's `pip.conf`** is pre-configured for the matching content channel (verify via the `com.redhat.aiplatform.index_url` label), so `pip install` resolves from the correct index automatically — no explicit `--index-url` is needed in the Dockerfile. The `--index-url` line at the top of `requirements.txt` documents which channel the pins were resolved against.
 
 ### Determining the fix version
 
@@ -129,8 +124,8 @@ Each CVE ticket targets a **single container image** identified by the image nam
 When fixing a CVE that requires bumping a Python dependency version:
 
 1. **Do NOT assume the upstream fix version is available.** The private index may not mirror every version from public PyPI.
-2. **Query the index to find available versions.** Read the `--index-url` from the affected image's Dockerfile, then fetch `{index-url}/{package}/` to find which versions are available.
-3. **If the package is a direct dependency** listed in `pyproject.toml`, update the version constraint there and **regenerate `requirements.txt`** using `uv pip compile` with the index URL from the Dockerfile (see [Regenerate Requirements](#regenerate-requirements-with-hashes) below). **Important:** `uv pip compile` does not emit the `--index-url` line in its output. After regenerating, verify the first line of `requirements.txt` still contains `--index-url=<AIPCC_INDEX_URL>` — if missing, restore it. Without this line, `pip install -r requirements.txt` resolves against public PyPI instead of the AIPCC index, breaking downstream builds.
+2. **Query the index to find available versions.** Read the `--index-url` from the top of the affected image's `requirements.txt`, then fetch `{index-url}/{package}/` to find which versions are available. Use version-aware sorting when listing — a plain string sort puts `2026.9.4` after `2026.10.19` and hides newer builds.
+3. **If the package is a direct dependency** listed in `pyproject.toml`, update the version constraint there and **regenerate `requirements.txt`** using `uv pip compile` with the channel index URL (see [Regenerate Requirements](#regenerate-requirements) below). **Important:** after regenerating, verify `requirements.txt` contains exactly one `--index-url=<AIPCC_INDEX_URL>` line — depending on the variant's `[tool.uv.pip] emit-index-url` setting, uv may emit the line itself or omit it (the cuda variant omits it; restore the line manually if absent, and de-duplicate if it emitted one). This line documents which channel the pins were resolved against; the base image's `pip.conf` also points at the same channel, so builds work either way — but keeping the line in sync avoids confusion when the base image is bumped to a different channel.
 4. **If the package is a transitive dependency** (only in `requirements.txt`, not in `pyproject.toml`), update the pinned version directly in `requirements.txt` using the exact pin format (`package==x.y.z`).
 5. **Use compatible release constraints** when adding or updating constraints in `pyproject.toml`. Use `~=X.Y.Z` (equivalent to `>=X.Y.Z,<X.(Y+1).0`) to pin to the current minor series (e.g., `~=3.14.0`). Unbounded `>=X.Y.Z` allows silent upgrades on lock refresh that may introduce new vulnerabilities.
 
@@ -163,11 +158,10 @@ Update to dependencies **other than** CUDA, ROCm, PyTorch, or Training Hub.
 3. Coordinate with Notebooks team for the new base image
 4. Update `Dockerfile` - change base image reference
 5. Update `pyproject.toml` - adjust version constraints as needed
-6. Regenerate `requirements.txt`:
+6. Regenerate `requirements.txt` (then verify the `--index-url` header line — see CVE fixes above):
    ```bash
    uv pip compile \
-     --generate-hashes \
-     --index-url=<NEW_AIPCC_INDEX_URL> \
+     --index-url=<AIPCC_CHANNEL_INDEX_URL> \
      --python-platform=linux \
      --python-version=<PYTHON_VERSION> \
      -o requirements.txt \
@@ -204,6 +198,10 @@ directories following the old convention.
 
 ### Local Build (Midstream)
 
+The base images are RHEL-based and ship **no yum repositories** — RHEL package
+installs during the build require entitlement certificates bind-mounted into
+the build container.
+
 ```bash
 cd <image-directory>
 podman build -t <tag> .
@@ -216,16 +214,17 @@ cd <image-directory>
 podman build --build-arg DOWNSTREAM=true --build-arg BASE_IMAGE=<aipcc-base-image> -t <tag> .
 ```
 
-### Regenerate Requirements with Hashes
+### Regenerate Requirements
 
 ```bash
 cd <image-directory>
-uv pip compile --generate-hashes \
-  --index-url=<AIPCC_INDEX_URL> \
+uv pip compile \
+  --index-url=<AIPCC_CHANNEL_INDEX_URL> \
   --python-platform=linux \
   --python-version=<PYTHON_VERSION> \
   -o requirements.txt \
   pyproject.toml
+# then verify exactly one --index-url line at the top (documents the channel; see CVE fixes above)
 ```
 
 ### Verify Universal Requirements
@@ -257,11 +256,10 @@ ENV CUDA_HOME=/usr/local/cuda \
 For ROCm images:
 
 ```dockerfile
-ENV ROCM_HOME=/opt/rocm \
-    HIP_PATH=/opt/rocm \
-    PATH=/opt/rocm/bin:${PATH} \
-    LD_LIBRARY_PATH=/opt/rocm/lib:${LD_LIBRARY_PATH} \
-    CPATH=/opt/rocm/include:${CPATH}
+ENV ROCM_HOME=/opt/rocm/core \
+    HIP_PATH=/opt/rocm/core \
+    PATH=/opt/rocm/core/bin:/opt/rocm/core/hip/bin:${PATH} \
+    LD_LIBRARY_PATH=/opt/rocm/core/lib:/opt/rocm/core/lib64:${LD_LIBRARY_PATH}
 ```
 
 **Note:** These environment variables are set in both midstream and downstream builds (they're safe defaults). AIPCC base images may override these with optimized values.
@@ -274,8 +272,8 @@ ENV ROCM_HOME=/opt/rocm \
 <image-directory>/
 ├── Dockerfile              # Multi-stage build with DOWNSTREAM arg for conditional sections
 ├── pyproject.toml          # Python dependencies (what we add on top of base)
-├── requirements.txt        # Locked dependencies with hashes (from AIPCC)
-├── entrypoint-universal.sh # Dual-mode entrypoint (workbench/runtime)
+├── requirements.txt        # Locked dependency pins (from the AIPCC channel; --index-url header)
+├── entrypoint-universal.sh # Runtime-only entrypoint (execs the workload command; fails fast without one)
 ├── LICENSE.md              # License file
 ├── cuda.repo               # CUDA DNF repo (used only when DOWNSTREAM!=true, CUDA images)
 ├── rocm.repo               # ROCm DNF repo (used only when DOWNSTREAM!=true, ROCm images)
