@@ -1,4 +1,4 @@
-# TH CPU Universal Image Dockerfile (torch 2.13.0)
+# TH CPU Training Runtime Image Dockerfile (torch 2.13.0)
 #
 # FIPS-friendly Features:
 # - Build tools are isolated in intermediate stage
@@ -12,7 +12,14 @@
 ################################################################################
 # Build Arguments
 ################################################################################
-ARG BASE_IMAGE=quay.io/opendatahub/odh-workbench-jupyter-minimal-cpu-py312-ubi9:3.6-v1.50
+# AIPCC channel-matched base image, pinned by epoch tag + digest.
+# The base's pip.conf is pre-configured for this channel
+# (see the com.redhat.aiplatform.index_url label). On every base tag
+# bump, verify the label still points at the PRODUCTION index:
+#   skopeo inspect --override-arch amd64 --override-os linux \
+#     docker://quay.io/aipcc/base-images/cpu-torch2.13-el9.8:<tag> \
+#     | jq -r '.Labels."com.redhat.aiplatform.index_url"'
+ARG BASE_IMAGE=quay.io/aipcc/base-images/cpu-torch2.13-el9.8:cpu-torch2.13-1797045641@sha256:9200130e4e30418ff85813898c4d2610b06cea7b23c48c70512118dc8ccc90c9
 ARG PYTHON_VERSION=3.12
 ARG DOWNSTREAM=false
 
@@ -31,9 +38,10 @@ COPY --chown=1001:0 pyproject.toml requirements.txt ./
 USER 1001
 WORKDIR /opt/app-root/src
 
-# Install dependencies from AIPCC prod index
+# Install pinned dependencies
+# No --index-url needed: the AIPCC base image's pip.conf is pre-configured
+# for this channel (verify via the com.redhat.aiplatform.index_url label).
 RUN pip install --no-cache-dir --no-deps \
-    --index-url=https://console.redhat.com/api/pypi/public-rhai/rhoai/3.6/cpu-ubi9/simple/\
     -r /tmp/deps/requirements.txt
 
 # Fix permissions for OpenShift
@@ -51,10 +59,10 @@ RUN rm -rf /tmp/deps
 FROM ${BASE_IMAGE} AS final
 
 LABEL name="th-torch-cpu-py312" \
-      summary="CPU Python 3.12 Training Hub 11 PyTorch 2.13.0 image on UBI9" \
-      description="Universal CPU training image combining Jupyter workbench and runtime ML stack on UBI9" \
-      io.k8s.display-name="CPU Python 3.12 Universal Training Image" \
-      io.k8s.description="Universal CPU training image: Jupyter workbench by default; runtime when command provided."
+      summary="CPU Python 3.12 Training Hub 12 PyTorch 2.13.0 image on UBI9" \
+      description="CPU training image - runtime ML stack on UBI9" \
+      io.k8s.display-name="CPU Python 3.12 Training Runtime Image" \
+      io.k8s.description="CPU training image: runtime by default."
 
 USER 0
 WORKDIR /opt/app-root/src
@@ -70,7 +78,10 @@ ARG DOWNSTREAM
 RUN if [ "${DOWNSTREAM}" != "true" ]; then \
     echo "MIDSTREAM BUILD: Installing system packages..." && \
     dnf install -y --setopt=install_weak_deps=False \
-        perl \
+        # perl-interpreter, not the perl meta-package: the meta pulls perl-devel ->
+        # redhat-rpm-config -> gcc-plugin-annobin, and no annobin build matches the
+        # base's gcc-11.5.0-15.el9_8. perl-interpreter provides /usr/bin/perl.
+        perl-interpreter \
         mesa-libGL \
         protobuf \
         skopeo && \
@@ -149,4 +160,3 @@ USER 1001
 WORKDIR /opt/app-root/src
 
 ENTRYPOINT ["/usr/local/bin/entrypoint-universal.sh"]
-CMD ["start-notebook.sh"]
