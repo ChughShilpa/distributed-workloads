@@ -13,7 +13,14 @@
 ################################################################################
 # Build Arguments
 ################################################################################
-ARG BASE_IMAGE=quay.io/opendatahub/odh-workbench-jupyter-minimal-cuda-py312-ubi9:3.6-v1.50
+# AIPCC channel-matched base image, pinned by epoch tag + digest.
+# The base's pip.conf is pre-configured for this channel
+# (see the com.redhat.aiplatform.index_url label). On every base tag
+# bump, verify the label still points at the PRODUCTION index:
+#   skopeo inspect --override-arch amd64 --override-os linux \
+#     docker://quay.io/aipcc/base-images/cuda13.0-torch2.13-el9.8:<tag> \
+#     | jq -r '.Labels."com.redhat.aiplatform.index_url"'
+ARG BASE_IMAGE=quay.io/aipcc/base-images/cuda13.0-torch2.13-el9.8:cuda13.0-torch2.13-1796874016@sha256:a5af37d31d580792e04f4e87c0291114491ff61e6ba85ecb1c1b043ecaee17f9
 ARG PYTHON_VERSION=3.12
 ARG DOWNSTREAM=false
 ARG OPENMPI_VERSION=4.1.6
@@ -36,9 +43,10 @@ COPY --chown=1001:0 pyproject.toml requirements.txt ./
 USER 1001
 WORKDIR /opt/app-root/src
 
-# Install dependencies from AIPCC prod index (pip, not uv — eMudhra / FIPS)
+# Install pinned dependencies
+# No --index-url needed: the AIPCC base image's pip.conf is pre-configured
+# for this channel (verify via the com.redhat.aiplatform.index_url label).
 RUN pip install --no-cache-dir --no-deps \
-    --index-url=https://console.redhat.com/api/pypi/public-rhai/rhoai/3.6/cuda13.0-ubi9/simple/ \
     -r /tmp/deps/requirements.txt
 
 # Fix permissions for OpenShift
@@ -49,6 +57,11 @@ RUN chmod -R g+w /opt/app-root/lib/python${PYTHON_VERSION}/site-packages \
 
 # Clean up
 RUN rm -rf /tmp/deps
+
+# NOTE: uv is intentionally excluded from this image. Its embedded
+# webpki-roots contain distrusted emSign CAs (RHAI-23454 /
+# CVE-2026-114406). As a result, GRPO LoRA training (openpipe-art's
+# managed vLLM runtime requires uv) is currently broken — see RHAI-51283.
 
 ################################################################################
 # Build Stage - CUDA-aware OpenMPI from upstream sources
@@ -69,11 +82,13 @@ COPY cuda.repo /etc/yum.repos.d/
 RUN mkdir -p /tmp/ucx-rpms \
  && if [ "${DOWNSTREAM}" != "true" ]; then \
     dnf install -y --setopt=install_weak_deps=False --disablerepo='mlnx_ofed*' \
-        curl \
         gcc \
         gcc-c++ \
         make \
-        perl \
+        # perl-interpreter, not the perl meta-package: the meta pulls perl-devel ->
+        # redhat-rpm-config -> gcc-plugin-annobin, and no annobin build matches the
+        # base's gcc-11.5.0-15.el9_8. perl-interpreter provides /usr/bin/perl.
+        perl-interpreter \
         tar \
         gzip \
         bzip2 \
@@ -138,10 +153,10 @@ RUN if [ "${DOWNSTREAM}" != "true" ]; then \
 FROM ${BASE_IMAGE} AS final
 
 LABEL name="th-torch-cuda-py312" \
-      summary="CUDA 13.0.2 Python 3.12 Training Hub 11 PyTorch 2.13.0 image on UBI9" \
-      description="Universal CUDA training image combining Jupyter workbench and runtime ML stack on UBI9" \
-      io.k8s.display-name="CUDA Python 3.12 Universal Training Image" \
-      io.k8s.description="Universal CUDA training image: Jupyter workbench by default; runtime when command provided."
+      summary="CUDA 13.0 Python 3.12 Training Hub 12 PyTorch 2.13.0 image on UBI9" \
+      description="CUDA training image - runtime ML stack on UBI9" \
+      io.k8s.display-name="CUDA Python 3.12 Training Runtime Image" \
+      io.k8s.description="CUDA training image: runtime by default."
 
 USER 0
 WORKDIR /opt/app-root/src
@@ -177,7 +192,7 @@ COPY cuda.repo /etc/yum.repos.d/
 RUN if [ "${DOWNSTREAM}" != "true" ]; then \
     echo "MIDSTREAM BUILD: Installing system packages..." && \
     dnf install -y --setopt=install_weak_deps=False --disablerepo='mlnx_ofed*' \
-        perl \
+        perl-interpreter \
         mesa-libGL \
         skopeo \
         libibverbs-utils \
@@ -242,10 +257,14 @@ RUN pip uninstall --yes opencv-python-headless polyfile-weave 2>/dev/null || tru
 RUN ln -sf /usr/local/cuda/lib64/libcudart.so \
     /opt/app-root/lib/python${PYTHON_VERSION}/site-packages/tilelang/lib/libcudart_stub.so
 
-# Drop uv inherited from the CUDA notebook base. Its embedded webpki-roots still
-# contain distrusted emSign CAs (RHAI-23454 / CVE-2026-114406). openpipe-art does
-# not require uv at runtime — the CPU image already ships without it.
-RUN rm -f /opt/app-root/bin/uv /opt/app-root/bin/uvx
+# NOTE: uv is deliberately NOT shipped in this image. Konflux check-payload (FIPS
+# gate) fails any shipped image containing uv — its rustls/aws-lc-rs TLS stack is
+# not a FIPS-validated module (RHAI-19880; this is also why AIPCC base images
+# dropped it). Consequence: openpipe-art's managed vLLM runtime, which runs
+# `uv sync` inside the training pod, does NOT function in this image. The GRPO /
+# TrainingHub workflow requires the TrainingHub-side switch to
+# ART_VLLM_RUNTIME_BIN pointing at this image's pre-installed vLLM server.
+# Do not add uv to requirements.txt or install it here.
 
 # The SDK replaces the container entrypoint and execs an MPI launcher directly,
 # so uid_entrypoint never runs on the launcher. The wrapper is linked at
@@ -318,4 +337,3 @@ USER 1001
 WORKDIR /opt/app-root/src
 
 ENTRYPOINT ["/usr/local/bin/entrypoint-universal.sh"]
-CMD ["start-notebook.sh"]
